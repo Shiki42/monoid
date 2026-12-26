@@ -404,7 +404,8 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
         let kind = field(frame,"type")
         match tasks { Some(t) => t.heard(raw,frame); None => () }
         match downgrade.observe_claude_frame(frame) {
-          Some((req_model, act_model)) => { let _ = input.report(Request::ModelDowngraded(input.key,input.turn,req_model,act_model)) }
+          Some(ModelDowngradeEvent::Downgraded(req_model, act_model)) => { let _ = input.report(Request::ModelDowngraded(input.key,input.turn,req_model,act_model)) }
+          Some(ModelDowngradeEvent::Recovered(req_model)) => { let _ = input.report(Request::ModelRecovered(input.key,input.turn,req_model)) }
           None => ()
         }
         match claude_tools_lost(raw,kind,tool_calls) { Some(why) => { let _ = input.report(Request::ToolsLost(input.key,input.turn,why)) }; None => () }

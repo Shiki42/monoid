@@ -194,9 +194,10 @@ fn pi_exchange_on(
           }
           match base_codec::json_parse(line) {
             Ok(frame) => {
-              if p.opened && field(frame, "type") == "message_end" && field(prop(frame, "message"), "role") == "assistant" {
-                match downgrade.observe_model(field(prop(frame, "message"), "model")) {
-                  Some((req_model, act_model)) => { let _ = input.report(Request::ModelDowngraded(input.key, input.turn, req_model, act_model)) }
+              if p.opened {
+                match downgrade.observe_pi_frame(frame) {
+                  Some(ModelDowngradeEvent::Downgraded(req_model, act_model)) => { let _ = input.report(Request::ModelDowngraded(input.key, input.turn, req_model, act_model)) }
+                  Some(ModelDowngradeEvent::Recovered(req_model)) => { let _ = input.report(Request::ModelRecovered(input.key, input.turn, req_model)) }
                   None => ()
                 }
               }
