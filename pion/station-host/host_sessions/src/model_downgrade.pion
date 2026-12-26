@@ -2,6 +2,7 @@
 // to a lower-tier model (e.g. Claude Code `model_refusal_fallback` or an assistant response on a lower version/tier).
 
 import "base_codec"
+import "host_runtime"
 import "host_upkeep"
 import "sql_db"
 import "station_ops"
@@ -56,6 +57,23 @@ fn base_model_key(id : String) -> String {
   base
 }
 
+/// Normalizes equivalent dotted and hyphenated version spellings (such as `gpt-5.2` and `gpt-5-2`) into one
+/// canonical dedup key while keeping non-version characters intact.
+fn canonical_model_dedup_key(id : String) -> String {
+  let base = base_model_key(id)
+  if is_placeholder_model(base) { return "" }
+  let sb = StringBuilder::new()
+  for i in 0..<base.length() {
+    let u = base.code_unit_at(i)
+    if u == 46 && i > 0 && i + 1 < base.length() && base_codec::mn_digits(base.slice(i - 1, i)) && base_codec::mn_digits(base.slice(i + 1, i + 2)) {
+      sb.write_string("-")
+    } else {
+      sb.write_string(base.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
 fn is_placeholder_model(base : String) -> Bool {
   base == "" || base_codec::string_in(DOWNGRADE_PLACEHOLDERS, base)
 }
@@ -71,6 +89,15 @@ fn compare_version_vecs(a : Array[Int64], b : Array[Int64]) -> Int {
   0
 }
 
+fn claude_family_rank(fam : String) -> Int {
+  match fam {
+    "opus" | "fable" => 3
+    "sonnet" => 2
+    "haiku" => 1
+    _ => 0
+  }
+}
+
 fn parse_claude_tier(base : String) -> Option[(String, Int, Array[Int64])] {
   let words = base_codec::mn_words(base)
   if words.length() == 0 { return None }
@@ -84,13 +111,8 @@ fn parse_claude_tier(base : String) -> Option[(String, Int, Array[Int64])] {
     }
   }
   if fam == "" { return None }
-  let rank = match fam {
-    "opus" => 3
-    "fable" => 3
-    "sonnet" => 2
-    "haiku" => 1
-    _ => return None
-  }
+  let rank = claude_family_rank(fam)
+  if rank == 0 { return None }
   let ver : Array[Int64] = []
   for w in words {
     if base_codec::mn_digits(w) {
@@ -110,6 +132,18 @@ fn versionless_claude_family(base : String) -> Option[String] {
   }
 }
 
+fn md_words(base : String) -> Array[String] {
+  let out : Array[String] = []
+  let by_dash = base_codec::mn_split(base, 45)
+  for part in by_dash {
+    let by_colon = base_codec::mn_split(part, 58)
+    for tok in by_colon {
+      if tok.length() > 0 { out.push(tok) }
+    }
+  }
+  out
+}
+
 fn push_dot_version_nums(token : String, out : Array[Int64]) -> Bool {
   if token == "" { return false }
   let parts = base_codec::mn_split(token, 46)
@@ -125,8 +159,49 @@ fn push_dot_version_nums(token : String, out : Array[Int64]) -> Bool {
   true
 }
 
-fn parse_generic_tier(base : String) -> Option[(String, Array[String], Int, Array[Int64])] {
-  let words = base_codec::mn_words(base)
+/// Parses parameter-size tokens such as `32b`, `8b`, `1.5b`, or `500m` into scaled million-parameter units
+/// (`1m` = 1000, `1b` = 1_000_000). Ignores context-length tokens like `128k`.
+fn parse_param_size(token : String) -> Option[Int64] {
+  if token.length() < 2 { return None }
+  let last = token.code_unit_at(token.length() - 1)
+  let scale = if last == 98 {
+    1000000L
+  } else if last == 109 {
+    1000L
+  } else {
+    return None
+  }
+  let num = token.slice(0, token.length() - 1)
+  let dot = num.index_of(".")
+  if dot < 0 {
+    if !base_codec::mn_digits(num) { return None }
+    match base_codec::parse_int64_str(num) {
+      Some(n) if n > 0L && n <= 1000000L => Some(n * scale)
+      _ => None
+    }
+  } else {
+    let whole_s = num.slice(0, dot)
+    let frac_s = num.slice(dot + 1, num.length())
+    if !base_codec::mn_digits(whole_s) || !base_codec::mn_digits(frac_s) || frac_s.length() > 3 { return None }
+    let whole = match base_codec::parse_int64_str(whole_s) {
+      Some(n) if n >= 0L && n <= 1000000L => n
+      _ => return None
+    }
+    let frac = match base_codec::parse_int64_str(frac_s) {
+      Some(n) => n
+      None => return None
+    }
+    let mut frac_scale = scale
+    for _ in 0..<frac_s.length() {
+      frac_scale = frac_scale / 10L
+    }
+    let total = whole * scale + frac * frac_scale
+    if total > 0L { Some(total) } else { None }
+  }
+}
+
+fn parse_generic_tier(base : String) -> Option[(String, Array[String], Int, Option[Int64], Array[Int64])] {
+  let words = md_words(base)
   if words.length() == 0 { return None }
   let first = words[0]
   let series = base_codec::mn_strip_version_tail(first)
@@ -137,7 +212,8 @@ fn parse_generic_tier(base : String) -> Option[(String, Array[String], Int, Arra
     let _ = push_dot_version_nums(tail, ver)
   }
   let subs : Array[String] = []
-  let mut tier = 2
+  let mut tier = 4
+  let mut size : Option[Int64] = None
   for i in 1..<words.length() {
     let w = words[i]
     if push_dot_version_nums(w, ver) {
@@ -146,15 +222,24 @@ fn parse_generic_tier(base : String) -> Option[(String, Array[String], Int, Arra
     if w.starts_with("v") && w.length() > 1 && push_dot_version_nums(w.slice(1, w.length()), ver) {
       continue
     }
+    match parse_param_size(w) {
+      Some(sz) => {
+        size = Some(sz)
+        continue
+      }
+      None => ()
+    }
     match w {
-      "ultra" => tier = 4
-      "max" | "pro" => tier = 3
-      "flash" => tier = 1
-      "mini" | "lite" | "nano" | "micro" => tier = 0
+      "ultra" => tier = 6
+      "max" | "pro" => tier = 5
+      "flash" => tier = 3
+      "mini" => tier = 2
+      "lite" => tier = 1
+      "nano" | "micro" => tier = 0
       _ => subs.push(w)
     }
   }
-  Some((series, subs, tier, ver))
+  Some((series, subs, tier, size, ver))
 }
 
 fn string_arrays_eq(a : Array[String], b : Array[String]) -> Bool {
@@ -165,8 +250,38 @@ fn string_arrays_eq(a : Array[String], b : Array[String]) -> Bool {
   true
 }
 
-/// Returns true only when `actual` is strictly lower-tier or an older version of the same series than `requested`.
-/// Conservative by design: returns false for aliases, context/routing variants, upgrades, or incomparable series.
+fn size_not_larger(actual : Option[Int64], requested : Option[Int64]) -> Bool {
+  match (actual, requested) {
+    (Some(a), Some(r)) => a <= r
+    _ => true
+  }
+}
+
+/// Returns true when two concrete model IDs refer to the same series, tier, size, and version
+/// (e.g. `gpt-5.2` and `gpt-5-2`, or `claude-opus-5.6` and `claude-opus-5-6`).
+fn same_model_tier(a : String, b : String) -> Bool {
+  let a_key = base_model_key(a)
+  let b_key = base_model_key(b)
+  if is_placeholder_model(a_key) || is_placeholder_model(b_key) { return false }
+  if a_key == b_key { return true }
+  match (parse_claude_tier(a_key), parse_claude_tier(b_key)) {
+    (Some((afam, _, aver)), Some((bfam, _, bver))) => {
+      return afam == bfam && aver.length() > 0 && bver.length() > 0 && compare_version_vecs(aver, bver) == 0
+    }
+    (Some(_), None) | (None, Some(_)) => return false
+    (None, None) => ()
+  }
+  match (parse_generic_tier(a_key), parse_generic_tier(b_key)) {
+    (Some((aser, asubs, atier, asize, aver)), Some((bser, bsubs, btier, bsize, bver))) => {
+      aser == bser && string_arrays_eq(asubs, bsubs) && atier == btier && asize == bsize && compare_version_vecs(aver, bver) == 0
+    }
+    _ => false
+  }
+}
+
+/// Returns true only when `actual` is strictly lower-tier, smaller parameter size, or an older version of the same
+/// series than `requested`. Conservative by design: returns false for aliases, context/routing variants, upgrades,
+/// or incomparable series.
 fn is_lower_tier_model(requested : String, actual : String) -> Bool {
   let req_base = base_model_key(requested)
   let act_base = base_model_key(actual)
@@ -182,14 +297,19 @@ fn is_lower_tier_model(requested : String, actual : String) -> Bool {
     (None, None) => ()
   }
   match (parse_generic_tier(req_base), parse_generic_tier(act_base)) {
-    (Some((rser, rsubs, rtier, rver)), Some((aser, asubs, atier, aver))) => {
+    (Some((rser, rsubs, rtier, rsize, rver)), Some((aser, asubs, atier, asize, aver))) => {
       if rser != aser || !string_arrays_eq(rsubs, asubs) { return false }
       if rver.length() > 0 && aver.length() > 0 {
         let cmp = compare_version_vecs(aver, rver)
-        if cmp < 0 { return atier <= rtier }
+        if cmp < 0 { return atier <= rtier && size_not_larger(asize, rsize) }
         if cmp > 0 { return false }
       }
-      atier < rtier
+      if atier < rtier { return size_not_larger(asize, rsize) }
+      if atier > rtier { return false }
+      match (rsize, asize) {
+        (Some(rs), Some(as_)) => as_ < rs
+        _ => false
+      }
     }
     _ => false
   }
@@ -208,42 +328,67 @@ fn is_sidechain_or_subagent(obj : base_codec::Json) -> Bool {
   false
 }
 
+fn claude_frame_has_error(frame : base_codec::Json) -> Bool {
+  if prop(frame, "isApiErrorMessage") is Bool(true) { return true }
+  match prop(frame, "error") {
+    Null => false
+    Bool(false) => false
+    Str(s) => s.trim() != ""
+    _ => true
+  }
+}
+
 /// Per-turn model-downgrade observer for live runtime streams.
-/// Resolves placeholder/alias requested models (`default`, `opus`, etc.), tracks the lowest warned tier so
-/// oscillations do not spam warnings, and resets once a valid main reply confirms recovery to the requested tier.
+/// Tracks the configured alias/placeholder, resolved concrete requested model, lowest warned tier, and pending
+/// refusal fallback separately so failed attempts never warn early, fallback replies are never learned as the
+/// requested baseline, and targetless fallbacks never leave the tracker stuck.
 struct ModelDowngradeTracker {
-  mut requested : String
+  mut requested_alias : String
+  mut resolved_requested : String
   mut lowest_warned_model : String
-  mut refusal_fallback : Bool
+  mut pending_fallback : Bool
   mut recovery_reported : Bool
 }
 
 fn ModelDowngradeTracker::new(requested : String) -> ModelDowngradeTracker {
+  let alias = requested.trim()
+  let alias_key = base_model_key(alias)
+  let resolved = if !is_placeholder_model(alias_key) && versionless_claude_family(alias_key).is_none() {
+    alias
+  } else {
+    ""
+  }
   ModelDowngradeTracker::{
-    requested: requested.trim(),
+    requested_alias: alias,
+    resolved_requested: resolved,
     lowest_warned_model: "",
-    refusal_fallback: false,
+    pending_fallback: false,
     recovery_reported: false,
   }
 }
 
 /// Resolves an unresolved placeholder (`""`, `"default"`, `"auto"`, `"best"`, `"opusplan"`) or versionless Claude
-/// alias (`"opus"`, `"sonnet"`, `"haiku"`, `"fable"`) using a concrete model reported by `init`, `originalModel`, or
-/// the first non-fallback reply. Never replaces an alias with a different/lower family.
+/// alias (`"opus"`, `"sonnet"`, `"haiku"`, `"fable"`) using a concrete model reported by `init`, `originalModel`,
+/// Pi `get_state`, or a healthy non-fallback reply. Never replaces an alias with a different/lower family.
 fn ModelDowngradeTracker::resolve_requested(self : ModelDowngradeTracker, candidate : String) -> Unit {
+  if self.resolved_requested != "" { return }
   let cand = candidate.trim()
   let cand_key = base_model_key(cand)
   if is_placeholder_model(cand_key) { return }
-  let req_key = base_model_key(self.requested)
-  if is_placeholder_model(req_key) {
-    self.requested = cand
+  let alias_key = base_model_key(self.requested_alias)
+  if is_placeholder_model(alias_key) {
+    if versionless_claude_family(cand_key).is_some() {
+      self.requested_alias = cand
+    } else {
+      self.resolved_requested = cand
+    }
     return
   }
-  match versionless_claude_family(req_key) {
+  match versionless_claude_family(alias_key) {
     Some(rfam) => {
       match parse_claude_tier(cand_key) {
         Some((cfam, _, cver)) if cfam == rfam && cver.length() > 0 => {
-          self.requested = cand
+          self.resolved_requested = cand
         }
         _ => ()
       }
@@ -252,44 +397,65 @@ fn ModelDowngradeTracker::resolve_requested(self : ModelDowngradeTracker, candid
   }
 }
 
-/// Records an observed answering model for the main agent.
+/// Records an authoritative completed, non-error, non-refusal main assistant reply.
+/// - Consumes any `pending_fallback` flag on this valid reply (even when `requested` is still unresolved).
+/// - Never learns a fallback reply or an unrecovered reply at/below `lowest_warned_model` as the requested baseline.
 /// - Emits `Downgraded(requested, actual)` only on a first downgrade or a strictly lower tier than `lowest_warned_model`.
-/// - When `confirm_recovery` is true and `actual` matches (or exceeds) `requested`, resets the lowest warned tier and
-///   emits `Recovered(requested)` once so session-level dedup also clears for future re-downgrades.
-fn ModelDowngradeTracker::observe_model(
+/// - Emits `Recovered(requested)` once when `actual` matches (or exceeds) `requested`, resetting dedup for re-downgrades.
+fn ModelDowngradeTracker::observe_authoritative_reply(
   self : ModelDowngradeTracker,
   actual : String,
-  forced~ : Bool = false,
-  confirm_recovery~ : Bool = false,
 ) -> Option[ModelDowngradeEvent] {
   let act = actual.trim()
   let act_key = base_model_key(act)
   if is_placeholder_model(act_key) { return None }
-  if !forced && !self.refusal_fallback {
+
+  let forced = self.pending_fallback
+  self.pending_fallback = false
+
+  // Only allow resolving an unresolved alias/placeholder from a non-fallback reply that is strictly above
+  // any currently active warned fallback tier.
+  let can_resolve = if forced {
+    false
+  } else if self.lowest_warned_model != "" {
+    is_lower_tier_model(act, self.lowest_warned_model)
+  } else {
+    true
+  }
+  if can_resolve {
     self.resolve_requested(act)
   }
-  let req = self.requested.trim()
+
+  let req = if self.resolved_requested != "" {
+    self.resolved_requested
+  } else {
+    self.requested_alias
+  }
   let req_key = base_model_key(req)
   if is_placeholder_model(req_key) { return None }
-  let same_unversioned_family = !forced && !self.refusal_fallback && match (versionless_claude_family(req_key), parse_claude_tier(act_key)) {
-    (Some(rfam), Some((afam, _, _))) => rfam == afam
-    _ => false
+
+  let at_or_above = if self.resolved_requested != "" {
+    same_model_tier(req, act) || is_lower_tier_model(act, req)
+  } else if forced || self.lowest_warned_model != "" {
+    false
+  } else {
+    match (versionless_claude_family(req_key), parse_claude_tier(act_key)) {
+      (Some(rfam), Some((afam, arank, _))) => rfam == afam || arank > claude_family_rank(rfam)
+      _ => false
+    }
   }
-  let at_or_above = req_key == act_key || same_unversioned_family || is_lower_tier_model(act, req)
+
   if at_or_above {
-    if confirm_recovery {
-      self.refusal_fallback = false
-      self.lowest_warned_model = ""
-      if !self.recovery_reported {
-        self.recovery_reported = true
-        return Some(ModelDowngradeEvent::Recovered(req))
-      }
+    self.lowest_warned_model = ""
+    if !self.recovery_reported {
+      self.recovery_reported = true
+      return Some(ModelDowngradeEvent::Recovered(req))
     }
     return None
   }
-  let triggered = forced || self.refusal_fallback || is_lower_tier_model(req, act)
+
+  let triggered = forced || is_lower_tier_model(req, act) || (self.lowest_warned_model != "" && is_lower_tier_model(self.lowest_warned_model, act))
   if !triggered { return None }
-  self.refusal_fallback = false
   if self.lowest_warned_model != "" && !is_lower_tier_model(self.lowest_warned_model, act) {
     return None
   }
@@ -298,7 +464,9 @@ fn ModelDowngradeTracker::observe_model(
   Some(ModelDowngradeEvent::Downgraded(req, act))
 }
 
-/// Inspects one parsed Claude Code stream-json frame (ignoring subagent, sidechain, and API-error frames).
+/// Inspects one parsed Claude Code stream-json frame.
+/// Only completed, non-error, non-refusal main `assistant` frames are authoritative for emitting downgrades,
+/// consuming `pending_fallback`, updating `lowest_warned_model`, and confirming recovery.
 fn ModelDowngradeTracker::observe_claude_frame(
   self : ModelDowngradeTracker,
   frame : base_codec::Json,
@@ -313,33 +481,18 @@ fn ModelDowngradeTracker::observe_claude_frame(
     }
     if subtype == "model_refusal_fallback" {
       self.resolve_requested(field(frame, "originalModel"))
-      self.refusal_fallback = true
-      let explicit_fb = match optional(field(frame, "fallbackModel").trim()) {
-        Some(m) => m
-        None => field(frame, "model").trim()
-      }
-      if !is_placeholder_model(base_model_key(explicit_fb)) {
-        return self.observe_model(explicit_fb, forced=true, confirm_recovery=false)
-      }
-      // Targetless fallback event: wait for the next valid main assistant reply rather than warning on a prior reply.
+      self.pending_fallback = true
       return None
     }
     return None
   }
-  if kind == "stream_event" {
-    let ev = prop(frame, "event")
-    if field(ev, "type") == "message_start" {
-      return self.observe_model(field(prop(ev, "message"), "model"), confirm_recovery=false)
-    }
-    return None
-  }
   if kind == "assistant" {
-    if prop(frame, "isApiErrorMessage") is Bool(true) { return None }
+    if claude_frame_has_error(frame) { return None }
     let msg = prop(frame, "message")
-    if is_sidechain_or_subagent(msg) { return None }
+    if is_sidechain_or_subagent(msg) || claude_frame_has_error(msg) { return None }
     let stop = field(msg, "stop_reason").trim()
-    if stop == "refusal" { return None }
-    return self.observe_model(field(msg, "model"), confirm_recovery=true)
+    if stop == "refusal" || stop == "error" || stop == "aborted" { return None }
+    return self.observe_authoritative_reply(field(msg, "model"))
   }
   None
 }
@@ -360,7 +513,40 @@ fn ModelDowngradeTracker::observe_pi_frame(
     None => field(msg, "stop_reason").trim()
   }
   if stop == "error" || stop == "aborted" { return None }
-  self.observe_model(field(msg, "model"), confirm_recovery=true)
+  self.observe_authoritative_reply(field(msg, "model"))
+}
+
+fn resolve_downgrade_account_key(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  profile_id : String,
+  runtime : String,
+) -> String {
+  if runtime == "acp" { return profile_id }
+  circuit_account(w_opt, db, owner, profile_id, runtime)
+}
+
+/// Captures the resolved account identifier for an active turn in memory so downgrade deduplication and recovery
+/// track the actual account rather than a mutable profile label/ID (never posted to chat).
+fn record_turn_account_key(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+  profile_id : String,
+  runtime : String,
+) -> Unit {
+  let acc = resolve_downgrade_account_key(w_opt, db, owner, profile_id, runtime)
+  owner.failover.turn_account_keys.set(key, (turn, acc))
+}
+
+fn clear_turn_account_key(owner : TurnOwner, key : String, turn : String) -> Unit {
+  match owner.failover.turn_account_keys.get(key) {
+    Some((t, _)) if t == turn => { let _ = owner.failover.turn_account_keys.remove(key) }
+    _ => ()
+  }
 }
 
 fn clear_model_downgraded_notified(owner : TurnOwner, key : String) -> Unit {
@@ -374,24 +560,64 @@ fn clear_model_downgraded_notified(owner : TurnOwner, key : String) -> Unit {
   }
 }
 
-/// Clears session-level downgrade dedup once a valid main assistant reply confirms recovery to `requested`
-/// (`Request::ModelRecovered`), so a subsequent re-downgrade warns again.
-fn model_recovered_mid_turn(owner : TurnOwner, key : String, turn : String, requested : String) -> Unit {
-  let pid = match owner.active.get(key) {
-    Some(run) if run.turn == turn => run.profile
-    _ => return
+/// Validates that `(key, turn)` is still the active, uncancelled, non-archived, non-superseded turn and returns
+/// `(profile_id, account_key)` captured for that turn.
+fn active_turn_for_downgrade(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+) -> Option[(String, String)] {
+  let run = match owner.active.get(key) {
+    Some(r) if r.turn == turn => r
+    _ => return None
   }
-  let req_key = base_model_key(requested)
-  if is_placeholder_model(req_key) { return }
-  let dedup_key = key + "\u{0000}" + pid + "\u{0000}" + req_key
-  let _ = owner.failover.model_downgraded_notified.remove(dedup_key)
+  if host_runtime::cancelled(run.stop) { return None }
+  if owner.stopping.get(key) == Some(turn) || owner.suspending.get(key) == Some(turn) { return None }
+  if changed_under_turn(owner, key).is_some() { return None }
+  if owner.archived.contains(key) || session_archived(db, key) { return None }
+  let account_key = match owner.failover.turn_account_keys.get(key) {
+    Some((t, acc)) if t == turn && acc != "" => acc
+    _ => {
+      let acc = resolve_downgrade_account_key(w_opt, db, owner, run.profile, session_runtime_of(db, key))
+      owner.failover.turn_account_keys.set(key, (turn, acc))
+      acc
+    }
+  }
+  Some((run.profile, account_key))
+}
+
+/// Clears session-level downgrade dedup for this `(session, account)` once a valid main assistant reply confirms
+/// recovery to `requested` (`Request::ModelRecovered`), so a subsequent re-downgrade warns again.
+fn model_recovered_mid_turn(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+  requested : String,
+) -> Unit {
+  let (_, account_key) = match active_turn_for_downgrade(w_opt, db, owner, key, turn) {
+    Some(pair) => pair
+    None => return
+  }
+  if canonical_model_dedup_key(requested) == "" { return }
+  let prefix = key + "\u{0000}" + account_key + "\u{0000}"
+  let matched : Array[String] = []
+  for k in owner.failover.model_downgraded_notified.keys() {
+    if k.starts_with(prefix) { matched.push(k) }
+  }
+  for k in matched {
+    let _ = owner.failover.model_downgraded_notified.remove(k)
+  }
 }
 
 /// Posts a deduplicated non-failure warning notice in the chat when the active turn's upstream runtime silently routes
 /// answers to a lower-tier model (`Request::ModelDowngraded`). Tracks the lowest warned tier per
-/// `(session, profile, requested)` so oscillations do not spam while further downgrades and post-recovery
-/// re-downgrades still warn. Keeps the shared notice free of account emails/profile IDs and avoids the `⚠️` failure
-/// prefix that triggers `#urgent` failure notifications during healthy turns.
+/// `(session, account, requested)` so oscillations do not spam while further downgrades and post-recovery
+/// re-downgrades still warn. Rejects cancelled, archived, or superseded turns, keeps the shared notice free of
+/// account emails/profile IDs, and avoids the `⚠️` failure prefix that triggers `#urgent` failure notifications.
 fn model_downgraded_mid_turn_with(
   w_opt : Option[World],
   db : sql_db::Db,
@@ -402,14 +628,14 @@ fn model_downgraded_mid_turn_with(
   actual : String,
   now_ms : Int64,
 ) -> Bool {
-  let pid = match owner.active.get(key) {
-    Some(run) if run.turn == turn => run.profile
-    _ => return false
+  let (pid, account_key) = match active_turn_for_downgrade(w_opt, db, owner, key, turn) {
+    Some(pair) => pair
+    None => return false
   }
-  let req_key = base_model_key(requested)
+  let req_dedup = canonical_model_dedup_key(requested)
   let act_key = base_model_key(actual)
-  if is_placeholder_model(req_key) || is_placeholder_model(act_key) || req_key == act_key { return false }
-  let dedup_key = key + "\u{0000}" + pid + "\u{0000}" + req_key
+  if req_dedup == "" || is_placeholder_model(act_key) || same_model_tier(requested, actual) { return false }
+  let dedup_key = key + "\u{0000}" + account_key + "\u{0000}" + req_dedup
   match owner.failover.model_downgraded_notified.get(dedup_key) {
     Some(prev_lowest) => {
       if !is_lower_tier_model(prev_lowest, act_key) {
@@ -433,6 +659,7 @@ fn model_downgraded_mid_turn_with(
     ],
   )
   let posted = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    if session_archived(t, key) { return Ok(false) }
     let thread = match session_notice_thread(t, key)? { Some(id) => id; None => return Ok(false) }
     let _ = station_says_in_tx(t, key, thread, said, now_ms, notice=Some(station_store::EntryNotice::coded(code)))?
     Ok(true)

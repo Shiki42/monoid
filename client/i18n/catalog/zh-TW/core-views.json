@@ -294,8 +294,6 @@
   "core-views.notice.model": "模型服務出錯了",
   "core-views.notice.modelLimit": "{model} 的專屬額度用完了",
   "core-views.notice.modelLimitNote": "換個模型現在就能聊",
-  "core-views.notice.modelDowngraded": "帳號「{profile}」將 {requested} 路由到了較低階的 {actual}",
-  "core-views.notice.modelDowngradedNote": "如不想繼續使用 {actual}，可在對話設定裡更換帳號或模型",
   "core-views.notice.network": "和模型服務的連線斷了，這輪停下了",
   "core-views.notice.networkRetrying": "和模型服務的連線斷了",
   "core-views.notice.noResult": "這輪沒有發訊息就停了",

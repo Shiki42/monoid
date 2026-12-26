@@ -294,8 +294,6 @@
   "core-views.notice.model": "モデルサービスでエラーが発生しました",
   "core-views.notice.modelLimit": "{model} 専用の利用枠を使い切りました",
   "core-views.notice.modelLimitNote": "モデルを変えれば今すぐ続けられます",
-  "core-views.notice.modelDowngraded": "アカウント「{profile}」で {requested} が下位モデルの {actual} にルーティングされました",
-  "core-views.notice.modelDowngradedNote": "{actual} で続けない場合は、チャット設定でアカウントかモデルを変更してください",
   "core-views.notice.network": "モデルサービスとの接続が切れ、このターンは停止しました",
   "core-views.notice.networkRetrying": "モデルサービスとの接続が切れました",
   "core-views.notice.noResult": "このターンはメッセージを送らずに停止しました",

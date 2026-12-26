@@ -294,8 +294,6 @@
   "core-views.notice.model": "모델 서비스에서 오류가 발생했습니다",
   "core-views.notice.modelLimit": "{model} 전용 한도를 모두 사용했습니다",
   "core-views.notice.modelLimitNote": "모델을 바꾸면 지금 바로 이어갈 수 있습니다",
-  "core-views.notice.modelDowngraded": "계정 “{profile}”에서 {requested}이(가) 하위 모델 {actual}(으)로 라우팅되었습니다",
-  "core-views.notice.modelDowngradedNote": "{actual}(으)로 계속하지 않으려면 대화 설정에서 계정이나 모델을 변경하세요",
   "core-views.notice.network": "모델 서비스와의 연결이 끊겨 이번 턴이 멈췄습니다",
   "core-views.notice.networkRetrying": "모델 서비스와의 연결이 끊겼습니다",
   "core-views.notice.noResult": "이번 턴은 메시지 없이 멈췄습니다",
