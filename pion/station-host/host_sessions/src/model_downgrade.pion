@@ -1,0 +1,338 @@
+// Real-time detection and warning notice when an upstream provider or runtime silently routes a session turn
+// to a lower-tier model (e.g. Claude Code `model_refusal_fallback` or an assistant response on a lower version/tier).
+
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_ops"
+import "station_store"
+
+let DOWNGRADE_CLAUDE_FAMILIES : ImmArray[String] = ["opus", "sonnet", "haiku", "fable"]
+
+/// Canonical base model key without provider/region/date/version stamps or `[...]` context suffixes.
+/// Returns "" for empty, synthetic, or placeholder ("default"/"auto") model IDs.
+fn base_model_key(id : String) -> String {
+  let trimmed = id.trim()
+  if trimmed == "" || trimmed == "<synthetic>" { return "" }
+  let k = base_codec::model_key(trimmed)
+  let at = k.index_of("[")
+  let base = if at >= 0 { k.slice(0, at) } else { k }
+  if base == "" || base == "default" || base == "auto" || base == "<synthetic>" { return "" }
+  base
+}
+
+fn compare_version_vecs(a : Array[Int64], b : Array[Int64]) -> Int {
+  let n = if a.length() > b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    let x = if i < a.length() { a[i] } else { 0L }
+    let y = if i < b.length() { b[i] } else { 0L }
+    if x < y { return -1 }
+    if x > y { return 1 }
+  }
+  0
+}
+
+fn parse_claude_tier(base : String) -> Option[(String, Int, Array[Int64])] {
+  let words = base_codec::mn_words(base)
+  if words.length() == 0 { return None }
+  let first = words[0]
+  if first != "claude" && !base_codec::string_in(DOWNGRADE_CLAUDE_FAMILIES, first) { return None }
+  let mut fam = ""
+  for w in words {
+    if base_codec::string_in(DOWNGRADE_CLAUDE_FAMILIES, w) {
+      fam = w
+      break
+    }
+  }
+  if fam == "" { return None }
+  let rank = match fam {
+    "opus" => 3
+    "fable" => 3
+    "sonnet" => 2
+    "haiku" => 1
+    _ => return None
+  }
+  let ver : Array[Int64] = []
+  for w in words {
+    if base_codec::mn_digits(w) {
+      match base_codec::parse_int64_str(w) {
+        Some(n) => ver.push(n)
+        None => ()
+      }
+    }
+  }
+  Some((fam, rank, ver))
+}
+
+fn push_dot_version_nums(token : String, out : Array[Int64]) -> Bool {
+  if token == "" { return false }
+  let parts = base_codec::mn_split(token, 46)
+  for p in parts {
+    if !base_codec::mn_digits(p) { return false }
+  }
+  for p in parts {
+    match base_codec::parse_int64_str(p) {
+      Some(n) => out.push(n)
+      None => return false
+    }
+  }
+  true
+}
+
+fn parse_generic_tier(base : String) -> Option[(String, Array[String], Int, Array[Int64])] {
+  let words = base_codec::mn_words(base)
+  if words.length() == 0 { return None }
+  let first = words[0]
+  let series = base_codec::mn_strip_version_tail(first)
+  if series == "" { return None }
+  let ver : Array[Int64] = []
+  if series.length() < first.length() {
+    let tail = first.slice(series.length(), first.length())
+    let _ = push_dot_version_nums(tail, ver)
+  }
+  let subs : Array[String] = []
+  let mut tier = 2
+  for i in 1..<words.length() {
+    let w = words[i]
+    if push_dot_version_nums(w, ver) {
+      continue
+    }
+    if w.starts_with("v") && w.length() > 1 && push_dot_version_nums(w.slice(1, w.length()), ver) {
+      continue
+    }
+    match w {
+      "ultra" => tier = 4
+      "max" | "pro" => tier = 3
+      "flash" => tier = 1
+      "mini" | "lite" | "nano" | "micro" => tier = 0
+      _ => subs.push(w)
+    }
+  }
+  Some((series, subs, tier, ver))
+}
+
+fn string_arrays_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+/// Returns true only when `actual` is strictly lower-tier or an older version of the same series than `requested`.
+/// Conservative by design: returns false for aliases, context variants, upgrades, or incomparable series.
+fn is_lower_tier_model(requested : String, actual : String) -> Bool {
+  let req_base = base_model_key(requested)
+  let act_base = base_model_key(actual)
+  if req_base == "" || act_base == "" || req_base == act_base { return false }
+  match (parse_claude_tier(req_base), parse_claude_tier(act_base)) {
+    (Some((rfam, rrank, rver)), Some((afam, arank, aver))) => {
+      if rfam == afam {
+        return rver.length() > 0 && aver.length() > 0 && compare_version_vecs(aver, rver) < 0
+      }
+      return arank < rrank
+    }
+    (Some(_), None) | (None, Some(_)) => return false
+    (None, None) => ()
+  }
+  match (parse_generic_tier(req_base), parse_generic_tier(act_base)) {
+    (Some((rser, rsubs, rtier, rver)), Some((aser, asubs, atier, aver))) => {
+      if rser != aser || !string_arrays_eq(rsubs, asubs) { return false }
+      if rver.length() > 0 && aver.length() > 0 {
+        let cmp = compare_version_vecs(aver, rver)
+        if cmp < 0 { return atier <= rtier }
+        if cmp > 0 { return false }
+      }
+      atier < rtier
+    }
+    _ => false
+  }
+}
+
+/// Per-turn model-downgrade observer for live runtime streams.
+struct ModelDowngradeTracker {
+  mut requested : String
+  mut last_actual : String
+  mut warned_actual_key : String
+  mut refusal_fallback : Bool
+}
+
+fn ModelDowngradeTracker::new(requested : String) -> ModelDowngradeTracker {
+  ModelDowngradeTracker::{
+    requested: requested.trim(),
+    last_actual: "",
+    warned_actual_key: "",
+    refusal_fallback: false,
+  }
+}
+
+/// Records an observed answering model for the main agent. Returns `Some((requested, actual))` once per distinct
+/// downgraded target model (or any differing model when `forced` by an explicit refusal fallback event).
+fn ModelDowngradeTracker::observe_model(
+  self : ModelDowngradeTracker,
+  actual : String,
+  forced~ : Bool = false,
+) -> Option[(String, String)] {
+  let act = actual.trim()
+  let act_key = base_model_key(act)
+  if act_key == "" { return None }
+  self.last_actual = act
+  let req = self.requested.trim()
+  let req_key = base_model_key(req)
+  if req_key == "" { return None }
+  if req_key == act_key {
+    self.refusal_fallback = false
+    return None
+  }
+  let triggered = forced || self.refusal_fallback || is_lower_tier_model(req, act)
+  if !triggered { return None }
+  if self.warned_actual_key == act_key { return None }
+  self.warned_actual_key = act_key
+  Some((req, act))
+}
+
+/// Inspects one parsed Claude Code stream-json frame (ignoring subagent and sidechain frames).
+fn ModelDowngradeTracker::observe_claude_frame(
+  self : ModelDowngradeTracker,
+  frame : base_codec::Json,
+) -> Option[(String, String)] {
+  if field(frame, "parent_tool_use_id").trim() != "" { return None }
+  if prop(frame, "isSidechain") is Bool(true) { return None }
+  let kind = field(frame, "type")
+  if kind == "system" {
+    let subtype = field(frame, "subtype")
+    if subtype == "init" {
+      if self.requested == "" {
+        let init_model = field(frame, "model").trim()
+        if base_model_key(init_model) != "" {
+          self.requested = init_model
+        }
+      }
+      return None
+    }
+    if subtype == "model_refusal_fallback" {
+      if self.requested == "" {
+        let orig = field(frame, "originalModel").trim()
+        if base_model_key(orig) != "" {
+          self.requested = orig
+        }
+      }
+      self.refusal_fallback = true
+      let explicit_fb = match optional(field(frame, "fallbackModel").trim()) {
+        Some(m) => m
+        None => field(frame, "model").trim()
+      }
+      if base_model_key(explicit_fb) != "" {
+        return self.observe_model(explicit_fb, forced=true)
+      }
+      if self.last_actual != "" {
+        return self.observe_model(self.last_actual, forced=true)
+      }
+      return None
+    }
+    return None
+  }
+  if kind == "stream_event" {
+    let ev = prop(frame, "event")
+    if field(ev, "type") == "message_start" {
+      return self.observe_model(field(prop(ev, "message"), "model"))
+    }
+    return None
+  }
+  if kind == "assistant" {
+    return self.observe_model(field(prop(frame, "message"), "model"))
+  }
+  None
+}
+
+fn clear_model_downgraded_notified(owner : TurnOwner, key : String) -> Unit {
+  let prefix = key + "\u{0000}"
+  let stale : Array[String] = []
+  for k in owner.failover.model_downgraded_notified.keys() {
+    if k.starts_with(prefix) { stale.push(k) }
+  }
+  for k in stale {
+    let _ = owner.failover.model_downgraded_notified.remove(k)
+  }
+}
+
+/// Posts a deduplicated warning notice in the chat when the active turn's upstream runtime silently routes
+/// answers to a lower-tier model (`Request::ModelDowngraded`).
+fn model_downgraded_mid_turn_with(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+  requested : String,
+  actual : String,
+  now_ms : Int64,
+) -> Bool {
+  let pid = match owner.active.get(key) {
+    Some(run) if run.turn == turn => run.profile
+    _ => return false
+  }
+  let req_key = base_model_key(requested)
+  let act_key = base_model_key(actual)
+  if req_key == "" || act_key == "" || req_key == act_key { return false }
+  let dedup_key = key + "\u{0000}" + pid + "\u{0000}" + req_key
+  if owner.failover.model_downgraded_notified.get(dedup_key) == Some(act_key) {
+    return false
+  }
+  let cfg = match failover_disk_json(w_opt, owner.data + "/config.json") {
+    Ok(c) => c
+    Err(_) => base_codec::json_obj([])
+  }
+  let prof_label = profile_label_in_cfg(cfg, pid)
+  let lang = failover_words(w_opt, owner.data)
+  let req_name = station_ops::model_name(requested, lang=Some(lang.lang))
+  let act_name = station_ops::model_name(actual, lang=Some(lang.lang))
+  let said = "⚠️ " + lang.tr("station.notice.modelDowngraded", [
+    ("requested", req_name),
+    ("actual", act_name),
+    ("profile", prof_label),
+  ])
+  let code = station_ops::notice_code(
+    "station.notice.modelDowngraded",
+    args=[
+      ("requested", base_codec::json_str(req_name)),
+      ("actual", base_codec::json_str(act_name)),
+      ("profile", base_codec::json_str(prof_label)),
+    ],
+    failed=true,
+  )
+  let posted = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let thread = match session_notice_thread(t, key)? { Some(id) => id; None => return Ok(false) }
+    let _ = station_says_in_tx(t, key, thread, said, now_ms, notice=Some(station_store::EntryNotice::coded(code)))?
+    Ok(true)
+  })
+  match posted {
+    Ok(true) => {
+      owner.failover.model_downgraded_notified.set(dedup_key, act_key)
+      match w_opt {
+        Some(w) => host_upkeep::station_log_warn(w, "hub", "session turn routed to lower-tier model", [
+          ("session", base_codec::json_str(key)),
+          ("turn", base_codec::json_str(turn)),
+          ("profile", base_codec::json_str(pid)),
+          ("requested", base_codec::json_str(requested)),
+          ("actual", base_codec::json_str(actual)),
+        ])
+        None => ()
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn model_downgraded_mid_turn(
+  w : World,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  turn : String,
+  requested : String,
+  actual : String,
+) -> Unit {
+  let _ = model_downgraded_mid_turn_with(Some(w), db, owner, key, turn, requested, actual, owner.wall_ms(w))
+}

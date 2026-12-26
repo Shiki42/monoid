@@ -335,6 +335,8 @@
   "core-views.notice.model": "The model service failed",
   "core-views.notice.modelLimit": "{model}'s own quota ran out",
   "core-views.notice.modelLimitNote": "Switch models to continue now",
+  "core-views.notice.modelDowngraded": "{requested} was routed to {actual} on {profile}",
+  "core-views.notice.modelDowngradedNote": "Switch accounts or models in chat settings if you do not want to continue on {actual}",
   "core-views.notice.network": "Lost the connection to the model service, so this turn stopped",
   "core-views.notice.networkRetrying": "Lost the connection to the model service",
   "core-views.notice.noResult": "This turn stopped without a message",

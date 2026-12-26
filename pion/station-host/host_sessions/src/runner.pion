@@ -317,6 +317,7 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
   let mut carried_ms = -1L
   let mut moves = 0
   let live = parse_claude::Live::new()
+  let downgrade = ModelDowngradeTracker::new(input.model)
   // The station's tools it called and has no answer of yet.
   let tool_calls : Array[Array[Int]] = []
   let mut renews : Option[Bool] = None
@@ -402,6 +403,10 @@ fn stream_turn_with(w : Option[World], prompt : String, input : RunnerInput, cre
         let frame = match base_codec::json_parse(raw) { Ok(f) => f; _ => { scanner.ack_line(consumed); continue } }
         let kind = field(frame,"type")
         match tasks { Some(t) => t.heard(raw,frame); None => () }
+        match downgrade.observe_claude_frame(frame) {
+          Some((req_model, act_model)) => { let _ = input.report(Request::ModelDowngraded(input.key,input.turn,req_model,act_model)) }
+          None => ()
+        }
         match claude_tools_lost(raw,kind,tool_calls) { Some(why) => { let _ = input.report(Request::ToolsLost(input.key,input.turn,why)) }; None => () }
         if kind == "command_lifecycle" {
           scanner.flush_ack(consumed)

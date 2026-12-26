@@ -122,6 +122,7 @@ fn pi_exchange_on(
     turn.prompted = true
   }
   let session = parse_pi::Session::new(turn, parse_pi::Live::new())
+  let downgrade = ModelDowngradeTracker::new(input.model)
   if !followed { p.opening = true } else { p.busy = true }
   if !p.opened {
     (p.io.write)(station_drivers::encode_pi_open())?
@@ -192,12 +193,20 @@ fn pi_exchange_on(
             }
           }
           match base_codec::json_parse(line) {
-            Ok(frame) => match pi_dialog_cancel_frame(frame) {
-              Some(reply_frame) => {
-                (p.io.write)(reply_frame)?
-                continue
+            Ok(frame) => {
+              if p.opened && field(frame, "type") == "message_end" && field(prop(frame, "message"), "role") == "assistant" {
+                match downgrade.observe_model(field(prop(frame, "message"), "model")) {
+                  Some((req_model, act_model)) => { let _ = input.report(Request::ModelDowngraded(input.key, input.turn, req_model, act_model)) }
+                  None => ()
+                }
               }
-              None => ()
+              match pi_dialog_cancel_frame(frame) {
+                Some(reply_frame) => {
+                  (p.io.write)(reply_frame)?
+                  continue
+                }
+                None => ()
+              }
             }
             Err(_) => ()
           }
